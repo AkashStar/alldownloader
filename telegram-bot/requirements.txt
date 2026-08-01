@@ -1,0 +1,8 @@
+# Telegram Bot framework
+python-telegram-bot[job-queue]==21.6
+
+# Video downloader
+yt-dlp>=2024.5.1
+
+# Optional: faster HTTP for yt-dlp (recommended)
+httpx>=0.27.0
