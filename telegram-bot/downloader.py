@@ -64,20 +64,20 @@ def validate_pornhub_url(url: str) -> str:
     except Exception as exc:
         raise InvalidURLError(f"Could not parse URL: {exc}") from exc
 
-    host = parsed.netloc.lower().lstrip("www.")
-    # Normalise: strip leading 'www.' for comparison
-    canonical_host = parsed.netloc.lower()
+    host = parsed.netloc.lower()
 
-    if canonical_host not in ALLOWED_HOSTS and host not in ALLOWED_HOSTS:
+    if host not in ALLOWED_HOSTS:
         raise InvalidURLError(
-            f"'{parsed.netloc}' is not a recognised Pornhub domain. "
-            "Please send a Pornhub video or Shorts URL."
+            f"'{host}' is not a recognised Pornhub domain. "
+            "Please send a Pornhub video or Shorts URL from pornhub.com."
         )
 
     # Must look like a video path (viewkey) or a Short (/shorts/…)
     path = parsed.path.lower()
+    query = parsed.query.lower()
     if not (
         "view_video.php" in path
+        or "viewkey=" in query
         or "/shorts/" in path
         or re.search(r"ph[0-9a-f]{10,}", url)
     ):
@@ -117,6 +117,9 @@ def download_video(url: str) -> str:
         "max_filesize": MAX_FILE_SIZE_BYTES,
         # Do not cache to avoid stale data
         "cachedir": False,
+        # --- Age gate bypass ---
+        # Tells yt-dlp to treat the user as 18+ and skip age-gate prompts
+        "age_limit": 18,
         # Provide a realistic browser User-Agent to avoid bot-detection blocks
         "http_headers": {
             "User-Agent": (
@@ -146,12 +149,17 @@ def download_video(url: str) -> str:
         )
     except yt_dlp.utils.DownloadError as exc:
         err_msg = str(exc).lower()
-        if "private" in err_msg or "login" in err_msg or "age" in err_msg:
+        if "private" in err_msg:
             raise UnsupportedContentError(
-                "This video is private, age-gated, or requires a login. "
-                "Only publicly accessible videos can be downloaded."
+                "This video is private and cannot be downloaded. "
+                "Only publicly listed videos are supported."
             )
-        if "not available" in err_msg or "no video" in err_msg:
+        if "login" in err_msg or "sign in" in err_msg or "account" in err_msg:
+            raise UnsupportedContentError(
+                "This video requires a Pornhub account to watch. "
+                "Only videos that are freely accessible without login are supported."
+            )
+        if "not available" in err_msg or "no video" in err_msg or "removed" in err_msg:
             raise UnsupportedContentError(
                 "No downloadable video was found at that URL. "
                 "The content may have been removed or is not a direct video link."
@@ -197,7 +205,7 @@ def _progress_hook(d: dict) -> None:
             pct = downloaded / total * 100
             logger.debug("Progress: %.1f%%", pct)
     elif d["status"] == "finished":
-        logger.debug("Download finished, merging/converting if needed…")
+        logger.debug("Download finished, merging/converting if needed...")
 
 
 def _find_output_file(unique_id: str) -> str | None:
