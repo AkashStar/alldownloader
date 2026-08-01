@@ -11,6 +11,7 @@ Responsibilities:
 import logging
 import os
 import re
+import subprocess
 from urllib.parse import urlparse
 from pathlib import Path
 import uuid
@@ -109,36 +110,84 @@ def validate_pornhub_url(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Quality tiers — tried in order until the file fits under 50 MB
+# ---------------------------------------------------------------------------
+
+# Each tier is (label, yt-dlp format string).
+# We try from best to worst; if the resulting file is still too large we
+# move to the next tier.  After all tiers are exhausted we ffmpeg-reencode
+# to hit the target size.
+_QUALITY_TIERS: list[tuple[str, str]] = [
+    (
+        "Best quality",
+        (
+            "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=1080]+bestaudio/"
+            "best[height<=1080]"
+        ),
+    ),
+    (
+        "720p",
+        (
+            "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=720]+bestaudio/"
+            "best[height<=720]"
+        ),
+    ),
+    (
+        "480p",
+        (
+            "bestvideo[ext=mp4][height<=480]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=480]+bestaudio/"
+            "best[height<=480]"
+        ),
+    ),
+    (
+        "360p",
+        (
+            "bestvideo[ext=mp4][height<=360]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=360]+bestaudio/"
+            "best[height<=360]"
+        ),
+    ),
+    (
+        "Lowest quality",
+        "worstvideo+worstaudio/worst",
+    ),
+]
+
+# Target slightly below 50 MB to leave room for Telegram's overhead
+_TARGET_BYTES = 45 * 1024 * 1024   # 45 MB hard target for re-encode
+_LIMIT_BYTES  = MAX_FILE_SIZE_BYTES  # 50 MB absolute ceiling
+
+
+# ---------------------------------------------------------------------------
 # Download
 # ---------------------------------------------------------------------------
 
 def download_video(url: str) -> str:
     """
-    Download the video at *url* using yt-dlp.
+    Download the video at *url*, automatically stepping down quality tiers
+    until the file fits within Telegram's 50 MB upload limit.
 
-    Returns the absolute path of the downloaded MP4 file.
-    Raises one of the custom exceptions defined above on failure.
+    If all tiers still produce an oversized file, ffmpeg re-encodes the
+    lowest-quality download to hit a 45 MB target size.
+
+    Returns the absolute path of the final MP4.
+    Raises UnsupportedContentError, DownloadError, or FileTooLargeError.
     """
-    # Use a unique filename to avoid collisions between concurrent downloads
-    unique_id = uuid.uuid4().hex
-    output_template = os.path.join(DOWNLOADS_DIR, f"{unique_id}.%(ext)s")
+    logger.info("Starting download: %s", url)
 
-    ydl_opts: dict = {
-        "format": YTDLP_FORMAT,
-        "outtmpl": output_template,
-        # Merge streams into a single MP4 container when possible
+    # Common yt-dlp options shared across all tiers
+    base_opts: dict = {
         "merge_output_format": "mp4",
-        # Suppress yt-dlp's own stdout chatter; we use our logger instead
         "quiet": True,
         "no_warnings": False,
-        # Abort if the file is already known to exceed the size limit
-        "max_filesize": MAX_FILE_SIZE_BYTES,
-        # Do not cache to avoid stale data
         "cachedir": False,
-        # --- Age gate bypass ---
-        # Tells yt-dlp to treat the user as 18+ and skip age-gate prompts
         "age_limit": 18,
-        # Provide a realistic browser User-Agent to avoid bot-detection blocks
+        "writeinfojson": False,
+        "retries": 3,
+        "fragment_retries": 3,
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -146,68 +195,187 @@ def download_video(url: str) -> str:
                 "Chrome/124.0.0.0 Safari/537.36"
             )
         },
-        # Progress hooks (optional — could pipe to Telegram status updates)
         "progress_hooks": [_progress_hook],
-        # Write metadata so we can log the video title
-        "writeinfojson": False,
-        # Retries on transient network errors
-        "retries": 3,
-        "fragment_retries": 3,
     }
 
-    logger.info("Starting download: %s", url)
+    last_downloaded: str | None = None   # path from the most recent successful dl
+    last_duration:   float | None = None # video duration in seconds (for re-encode)
+
+    for label, fmt in _QUALITY_TIERS:
+        unique_id = uuid.uuid4().hex
+        output_template = os.path.join(DOWNLOADS_DIR, f"{unique_id}.%(ext)s")
+
+        ydl_opts = {**base_opts, "format": fmt, "outtmpl": output_template}
+
+        logger.info("Trying quality tier: %s", label)
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        except yt_dlp.utils.DownloadError as exc:
+            _raise_known_errors(exc)
+            raise DownloadError(f"Download failed: {exc}") from exc
+        except Exception as exc:
+            raise DownloadError(f"Unexpected error during download: {exc}") from exc
+
+        file_path = _find_output_file(unique_id)
+        if file_path is None:
+            raise DownloadError("Download appeared to succeed but the output file could not be located.")
+
+        file_size = os.path.getsize(file_path)
+        logger.info(
+            "Tier '%s' → %.1f MB", label, file_size / 1_048_576
+        )
+
+        # Cache duration for potential re-encode later
+        if info and last_duration is None:
+            last_duration = info.get("duration")  # seconds (float)
+
+        if file_size <= _LIMIT_BYTES:
+            # ✅ Fits — clean up any previous oversized attempt and return
+            if last_downloaded and os.path.exists(last_downloaded):
+                os.remove(last_downloaded)
+            logger.info("File fits (%.1f MB). Using tier: %s", file_size / 1_048_576, label)
+            return file_path
+
+        # Too large — keep this file as fallback for re-encode, try next tier
+        if last_downloaded and os.path.exists(last_downloaded):
+            os.remove(last_downloaded)  # discard previous oversized copy
+        last_downloaded = file_path
+
+    # -----------------------------------------------------------------------
+    # All tiers exhausted — re-encode the smallest download with ffmpeg
+    # -----------------------------------------------------------------------
+    if last_downloaded and os.path.exists(last_downloaded):
+        logger.info("All tiers exceeded limit — attempting ffmpeg re-encode to 45 MB")
+        reencoded = _reencode_to_target(last_downloaded, last_duration)
+        os.remove(last_downloaded)  # remove the oversized source
+
+        if reencoded and os.path.exists(reencoded):
+            final_size = os.path.getsize(reencoded)
+            if final_size <= _LIMIT_BYTES:
+                logger.info("Re-encode succeeded: %.1f MB", final_size / 1_048_576)
+                return reencoded
+            os.remove(reencoded)
+
+    raise FileTooLargeError(
+        "This video could not be compressed below 50 MB even at the lowest quality. "
+        "It may be an extremely long video. Try a shorter clip."
+    )
+
+
+# ---------------------------------------------------------------------------
+# ffmpeg re-encode
+# ---------------------------------------------------------------------------
+
+def _reencode_to_target(source: str, duration: float | None) -> str | None:
+    """
+    Re-encode *source* with ffmpeg targeting _TARGET_BYTES (45 MB).
+
+    Uses a two-pass bitrate calculation:
+        target_bitrate = (target_size_bits / duration) - audio_bitrate
+
+    Returns the path of the re-encoded file, or None on failure.
+    """
+    if not duration or duration <= 0:
+        # Probe duration from the file itself
+        duration = _probe_duration(source)
+
+    if not duration or duration <= 0:
+        logger.warning("Cannot re-encode: unknown video duration")
+        return None
+
+    audio_bitrate_kbps = 96      # keep audio at 96 kbps
+    target_bits        = _TARGET_BYTES * 8
+    video_bitrate_kbps = max(
+        200,  # minimum viable video bitrate
+        int(target_bits / duration / 1000) - audio_bitrate_kbps,
+    )
+
+    output_path = source.replace(".mp4", "_reenc.mp4")
+    if output_path == source:
+        output_path = source + "_reenc.mp4"
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", source,
+        "-c:v", "libx264",
+        "-b:v", f"{video_bitrate_kbps}k",
+        "-c:a", "aac",
+        "-b:a", f"{audio_bitrate_kbps}k",
+        "-movflags", "+faststart",   # web-optimised MP4
+        "-preset", "fast",
+        output_path,
+    ]
+
+    logger.info(
+        "ffmpeg re-encode: video=%dk audio=%dk duration=%.0fs → %s",
+        video_bitrate_kbps, audio_bitrate_kbps, duration, output_path,
+    )
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except yt_dlp.utils.MaxDownloadsReached:
-        raise FileTooLargeError(
-            "The video exceeds the 50 MB limit that Telegram allows for file uploads. "
-            "Try a shorter clip or lower-quality source."
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=300,  # 5-minute hard limit
         )
-    except yt_dlp.utils.DownloadError as exc:
-        err_msg = str(exc).lower()
-        if "private" in err_msg:
-            raise UnsupportedContentError(
-                "This video is private and cannot be downloaded. "
-                "Only publicly listed videos are supported."
-            )
-        if "login" in err_msg or "sign in" in err_msg or "account" in err_msg:
-            raise UnsupportedContentError(
-                "This video requires a Pornhub account to watch. "
-                "Only videos that are freely accessible without login are supported."
-            )
-        if "not available" in err_msg or "no video" in err_msg or "removed" in err_msg:
-            raise UnsupportedContentError(
-                "No downloadable video was found at that URL. "
-                "The content may have been removed or is not a direct video link."
-            )
-        raise DownloadError(f"Download failed: {exc}") from exc
+        if result.returncode != 0:
+            logger.error("ffmpeg failed:\n%s", result.stderr.decode(errors="replace")[-2000:])
+            return None
+        return output_path
+    except subprocess.TimeoutExpired:
+        logger.error("ffmpeg re-encode timed out")
+        return None
     except Exception as exc:
-        raise DownloadError(f"Unexpected error during download: {exc}") from exc
+        logger.error("ffmpeg re-encode error: %s", exc)
+        return None
 
-    # Locate the output file — yt-dlp may change the extension after merging
-    title = info.get("title", "video") if info else "video"
-    logger.info("Downloaded: %s", title)
 
-    # Search for the file yt-dlp actually wrote
-    downloaded_file = _find_output_file(unique_id)
-    if downloaded_file is None:
-        raise DownloadError(
-            "Download appeared to succeed but the output file could not be located."
+def _probe_duration(file_path: str) -> float | None:
+    """Use ffprobe to read the duration of a video file in seconds."""
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                file_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
         )
+        return float(result.stdout.decode().strip())
+    except Exception:
+        return None
 
-    # Final size check (in case max_filesize was bypassed for single-stream downloads)
-    file_size = os.path.getsize(downloaded_file)
-    if file_size > MAX_FILE_SIZE_BYTES:
-        os.remove(downloaded_file)
-        raise FileTooLargeError(
-            f"The downloaded file ({file_size // (1024 * 1024)} MB) exceeds the "
-            "50 MB Telegram upload limit."
+
+# ---------------------------------------------------------------------------
+# Error classification helper
+# ---------------------------------------------------------------------------
+
+def _raise_known_errors(exc: Exception) -> None:
+    """
+    Inspect a yt-dlp DownloadError and raise a more specific exception if
+    the cause is identifiable.  Does nothing if the cause is unknown.
+    """
+    msg = str(exc).lower()
+    if "private" in msg:
+        raise UnsupportedContentError(
+            "This video is private and cannot be downloaded. "
+            "Only publicly listed videos are supported."
         )
-
-    logger.info("Output file: %s (%.1f MB)", downloaded_file, file_size / 1_048_576)
-    return downloaded_file
+    if "login" in msg or "sign in" in msg or "account" in msg:
+        raise UnsupportedContentError(
+            "This video requires a Pornhub account to watch. "
+            "Only freely accessible videos are supported."
+        )
+    if "not available" in msg or "no video" in msg or "removed" in msg:
+        raise UnsupportedContentError(
+            "No downloadable video was found at that URL. "
+            "The content may have been removed."
+        )
 
 
 # ---------------------------------------------------------------------------
