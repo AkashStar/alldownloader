@@ -48,9 +48,12 @@ class DownloadError(RuntimeError):
 
 def validate_pornhub_url(url: str) -> str:
     """
-    Validate that *url* points to a Pornhub video or Short.
+    Validate that *url* points to a Pornhub video, Short, or Shortie.
 
-    Returns the cleaned URL on success.
+    Also normalises /shorts/ and /shorties/ URLs into the direct
+    view_video.php?viewkey= form that yt-dlp handles correctly.
+
+    Returns the (possibly rewritten) URL on success.
     Raises InvalidURLError if the URL is invalid or off-domain.
     """
     url = url.strip()
@@ -72,14 +75,29 @@ def validate_pornhub_url(url: str) -> str:
             "Please send a Pornhub video or Shorts URL from pornhub.com."
         )
 
-    # Must look like a video path (viewkey) or a Short (/shorts/…)
-    path = parsed.path.lower()
+    path  = parsed.path.lower()
     query = parsed.query.lower()
+
+    # --- Normalise Shorts / Shorties URLs ---
+    # e.g. /shorts/ph636df2f641509 or /shorties/ph636df2f641509
+    # yt-dlp treats these as playlist pages; convert to the direct viewkey URL.
+    if "/shorts/" in path or "/shorties/" in path:
+        viewkey_match = re.search(r"(ph[0-9a-f]{8,})", url)
+        if viewkey_match:
+            viewkey = viewkey_match.group(1)
+            url = f"https://www.pornhub.com/view_video.php?viewkey={viewkey}"
+            logger.debug("Normalised short URL → %s", url)
+            return url
+        raise InvalidURLError(
+            "Could not extract the video ID from that Shorts URL. "
+            "Please copy the full URL directly from the Pornhub page."
+        )
+
+    # --- Standard video URL check ---
     if not (
         "view_video.php" in path
         or "viewkey=" in query
-        or "/shorts/" in path
-        or re.search(r"ph[0-9a-f]{10,}", url)
+        or re.search(r"ph[0-9a-f]{8,}", url)
     ):
         raise InvalidURLError(
             "The URL does not appear to point to a Pornhub video or Short. "
