@@ -1,44 +1,41 @@
-# [Project name]
+# Pornhub Downloader Telegram Bot
 
-_Replace the heading above with the project's name, and this line with one sentence describing what this app does for users._
+A Telegram bot that accepts Pornhub video and Shorts URLs, downloads them with yt-dlp, and sends the MP4 back to the user.
 
 ## Run & Operate
 
-- `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
-- `pnpm run typecheck` — full typecheck across all packages
-- `pnpm run build` — typecheck + build all packages
-- `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
-- `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
-- Required env: `DATABASE_URL` — Postgres connection string
+- **Telegram Bot** workflow — `cd telegram-bot && python main.py` (runs continuously)
+- Required secret: `BOT_TOKEN` — Telegram bot token from @BotFather
 
 ## Stack
 
-- pnpm workspaces, Node.js 24, TypeScript 5.9
-- API: Express 5
-- DB: PostgreSQL + Drizzle ORM
-- Validation: Zod (`zod/v4`), `drizzle-zod`
-- API codegen: Orval (from OpenAPI spec)
-- Build: esbuild (CJS bundle)
+- Python 3.11
+- python-telegram-bot 22.x (long-polling)
+- yt-dlp (video download)
+- ffmpeg (system dep — stream merging)
 
 ## Where things live
 
-_Populate as you build — short repo map plus pointers to the source-of-truth file for DB schema, API contracts, theme files, etc._
+```
+telegram-bot/
+├── main.py        — bot entry point, handlers
+├── downloader.py  — yt-dlp download logic & URL validation
+├── config.py      — constants, reads BOT_TOKEN from Secrets
+├── requirements.txt
+└── downloads/     — temp files (auto-created, deleted after each send)
+```
 
 ## Architecture decisions
 
-_Populate as you build — non-obvious choices a reader couldn't infer from the code (3-5 bullets)._
-
-## Product
-
-_Describe the high-level user-facing capabilities of this app once they exist._
+- URL validation rejects non-Pornhub domains before any download attempt.
+- Downloads run in a thread executor so the async bot loop is never blocked.
+- Temp files are always deleted in a `finally` block regardless of success/failure.
+- Max file size capped at 50 MB — Telegram Bot API hard limit for video uploads.
+- ffmpeg is installed as a system dependency so yt-dlp can merge video+audio streams.
 
 ## User preferences
 
-_Populate as you build — explicit user instructions worth remembering across sessions._
-
-## Gotchas
-
-_Populate as you build — sharp edges, "always run X before Y" rules._
+- Bot token stored in Replit Secrets as `BOT_TOKEN`.
 
 ## Pointers
 
