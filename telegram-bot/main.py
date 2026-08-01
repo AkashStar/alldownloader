@@ -56,17 +56,17 @@ logger.info("Downloads directory ready: %s", DOWNLOADS_DIR)
 # ---------------------------------------------------------------------------
 
 WELCOME_MESSAGE = (
-    "👋 *Welcome to the Pornhub Video Downloader Bot!*\n\n"
-    "Send me a publicly accessible *Pornhub video* or *Short* URL and I will "
-    "download it and send it back to you as an MP4 file.\n\n"
-    "📋 *How to use:*\n"
-    "1\\. Copy the video URL from Pornhub \\(video or Short\\)\n"
-    "2\\. Paste it here and hit send\n"
-    "3\\. Wait while I download and upload it for you\n\n"
-    "⚠️ *Limitations:*\n"
-    "• Only *public* videos are supported \\(no premium, private, or age\\-gated content\\)\n"
-    "• Maximum file size: *50 MB* \\(Telegram's upload limit\\)\n\n"
-    "_Powered by yt\\-dlp_"
+    "👋 <b>Welcome to the Pornhub Video Downloader Bot!</b>\n\n"
+    "Send me a publicly accessible <b>Pornhub video</b> or <b>Short</b> URL "
+    "and I will download it and send it back to you as an MP4 file.\n\n"
+    "📋 <b>How to use:</b>\n"
+    "1. Copy the video URL from Pornhub (video or Short)\n"
+    "2. Paste it here and hit send\n"
+    "3. Wait while I download and upload it for you\n\n"
+    "⚠️ <b>Limitations:</b>\n"
+    "• Only <b>public</b> videos are supported (no premium, private, or age-gated content)\n"
+    "• Maximum file size: <b>50 MB</b> (Telegram upload limit)\n\n"
+    "<i>Powered by yt-dlp</i>"
 )
 
 
@@ -76,7 +76,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     logger.info("/start from user %s (id=%s)", user.username or user.first_name, user.id)
     await update.message.reply_text(
         WELCOME_MESSAGE,
-        parse_mode=constants.ParseMode.MARKDOWN_V2,
+        parse_mode=constants.ParseMode.HTML,
     )
 
 
@@ -90,7 +90,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     Flow:
       1. Validate the URL belongs to Pornhub.
-      2. Send a "Downloading…" status message.
+      2. Send a "Downloading..." status message.
       3. Download the video with yt-dlp.
       4. Send the MP4 to the user.
       5. Delete the temporary file.
@@ -112,18 +112,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except InvalidURLError as exc:
         logger.warning("Invalid URL from %s: %s", user.id, exc)
         await update.message.reply_text(
-            f"❌ *Invalid URL*\n\n{exc}\n\n"
-            "Please send a direct Pornhub video or Short URL, e.g.:\n"
-            "`https://www.pornhub.com/view_video.php?viewkey=ph...`",
-            parse_mode=constants.ParseMode.MARKDOWN_V2,
+            f"❌ <b>Invalid URL</b>\n\n{_escape_html(str(exc))}\n\n"
+            "Please send a direct Pornhub video or Short URL, for example:\n"
+            "<code>https://www.pornhub.com/view_video.php?viewkey=ph...</code>",
+            parse_mode=constants.ParseMode.HTML,
         )
         return
 
-    # --- Step 2: Send a "Downloading…" placeholder ---
-    status_msg = await update.message.reply_text(
-        "⏳ *Downloading…* Please wait.",
-        parse_mode=constants.ParseMode.MARKDOWN_V2,
-    )
+    # --- Step 2: Send a "Downloading..." placeholder ---
+    status_msg = await update.message.reply_text("⏳ <b>Downloading...</b> Please wait.",
+                                                  parse_mode=constants.ParseMode.HTML)
 
     video_path: str | None = None
 
@@ -133,24 +131,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             None, download_video, url
         )
 
-        # --- Step 4: Send the video ---
+        # --- Step 4: Upload ---
         await status_msg.edit_text(
-            "📤 *Uploading video to Telegram…*",
-            parse_mode=constants.ParseMode.MARKDOWN_V2,
+            "📤 <b>Uploading video to Telegram...</b>",
+            parse_mode=constants.ParseMode.HTML,
         )
 
         with open(video_path, "rb") as video_file:
             await update.message.reply_video(
                 video=video_file,
-                caption="✅ Here is your video\\!",
-                parse_mode=constants.ParseMode.MARKDOWN_V2,
+                caption="✅ Here is your video!",
                 supports_streaming=True,
                 read_timeout=120,
                 write_timeout=120,
                 connect_timeout=30,
             )
 
-        # Edit status to "done" and then clean it up
+        # Clean up the status message
         await status_msg.delete()
         logger.info("Successfully sent video to user %s", user.id)
 
@@ -158,41 +155,39 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except InvalidURLError as exc:
         logger.warning("URL validation failed mid-flow for %s: %s", user.id, exc)
         await status_msg.edit_text(
-            f"❌ *Invalid URL*\n\n{_escape_md(str(exc))}",
-            parse_mode=constants.ParseMode.MARKDOWN_V2,
+            f"❌ <b>Invalid URL</b>\n\n{_escape_html(str(exc))}",
+            parse_mode=constants.ParseMode.HTML,
         )
 
     except UnsupportedContentError as exc:
         logger.warning("Unsupported content for %s: %s", user.id, exc)
         await status_msg.edit_text(
-            f"🚫 *Unsupported content*\n\n{_escape_md(str(exc))}",
-            parse_mode=constants.ParseMode.MARKDOWN_V2,
+            f"🚫 <b>Unsupported content</b>\n\n{_escape_html(str(exc))}",
+            parse_mode=constants.ParseMode.HTML,
         )
 
     except FileTooLargeError as exc:
         logger.warning("File too large for %s: %s", user.id, exc)
         await status_msg.edit_text(
-            f"📦 *File too large*\n\n{_escape_md(str(exc))}",
-            parse_mode=constants.ParseMode.MARKDOWN_V2,
+            f"📦 <b>File too large</b>\n\n{_escape_html(str(exc))}",
+            parse_mode=constants.ParseMode.HTML,
         )
 
     except DownloadError as exc:
         logger.error("Download error for %s: %s", user.id, exc, exc_info=True)
         await status_msg.edit_text(
-            "⚠️ *Download failed*\n\n"
-            "Something went wrong while downloading the video\\. "
-            "Please check that the URL is correct and the video is publicly accessible\\.",
-            parse_mode=constants.ParseMode.MARKDOWN_V2,
+            "⚠️ <b>Download failed</b>\n\n"
+            "Something went wrong while downloading the video. "
+            "Please check that the URL is correct and the video is publicly accessible.",
+            parse_mode=constants.ParseMode.HTML,
         )
 
     except Exception as exc:  # pylint: disable=broad-except
-        logger.error(
-            "Unexpected error for user %s: %s", user.id, exc, exc_info=True
-        )
+        logger.error("Unexpected error for user %s: %s", user.id, exc, exc_info=True)
         await status_msg.edit_text(
-            "🔥 *Unexpected error*\n\n"
-            "An unexpected error occurred\\. Please try again later\\.",
-            parse_mode=constants.ParseMode.MARKDOWN_V2,
+            "🔥 <b>Unexpected error</b>\n\n"
+            "An unexpected error occurred. Please try again later.",
+            parse_mode=constants.ParseMode.HTML,
         )
 
     finally:
@@ -209,13 +204,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # Utility
 # ---------------------------------------------------------------------------
 
-def _escape_md(text: str) -> str:
-    """
-    Escape special MarkdownV2 characters in *text* so it renders safely.
-    Telegram MarkdownV2 requires escaping: _ * [ ] ( ) ~ ` > # + - = | { } . !
-    """
-    special = r"\_*[]()~`>#+-=|{}.!"
-    return "".join(f"\\{c}" if c in special else c for c in text)
+def _escape_html(text: str) -> str:
+    """Escape HTML special characters so user-facing error text renders safely."""
+    return (
+        text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +219,7 @@ def _escape_md(text: str) -> str:
 
 def main() -> None:
     """Build the Application and start long-polling."""
-    logger.info("Starting Pornhub Downloader Bot…")
+    logger.info("Starting Pornhub Downloader Bot...")
 
     app = (
         Application.builder()
